@@ -104,6 +104,60 @@ async fn agent_runs_a_tool_then_finishes() {
 }
 
 #[tokio::test]
+async fn every_turn_carries_the_clock_but_the_log_keeps_the_raw_text() {
+    let root = std::env::temp_dir().join(format!("masse-clock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let mut responses = VecDeque::new();
+    responses.push_back(ChatResponse {
+        content: "ok".into(),
+        ..Default::default()
+    });
+
+    let session = Arc::new(SessionStore::new(root.join("session.csv")));
+    let mut agent = Agent::new(
+        Arc::new(ScriptedProvider {
+            responses: Mutex::new(responses),
+        }),
+        Arc::new(builtin_registry()),
+        ToolContext::new(&root),
+        session.clone(),
+        AgentConfig {
+            model: "test".into(),
+            system_prompt: "s".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    agent.send("what is today?", None).await.unwrap();
+
+    let user = agent
+        .messages()
+        .iter()
+        .find(|m| m.role == harness_core::Role::User)
+        .expect("the user turn reaches the conversation");
+    assert!(
+        user.content.starts_with("<env>\nnow: "),
+        "the clock leads the turn: {}",
+        user.content
+    );
+    assert!(user.content.contains("tz: "));
+    assert!(user.content.ends_with("\n\nwhat is today?"));
+    // The stored event is what the user typed: no clock in session.csv.
+    let events = session.read_all().await.unwrap();
+    let logged = events
+        .iter()
+        .find(|e| e.event_type == "user_message")
+        .unwrap();
+    assert_eq!(logged.output, "what is today?");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn path_escape_is_rejected() {
     let root = std::env::temp_dir().join(format!("masse-escape-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

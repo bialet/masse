@@ -302,6 +302,7 @@ file.
 | `--new` | — | — | Start a new session (conflicts with `--resume`/`--session`) |
 | `--resume` | — | current session | Resume a session id, or `last` |
 | `--compact-at` | `MASSE_COMPACT_AT` | `70` | Compact context at this % of the window (`0` disables; raw log is kept) |
+| — | `MASSE_NOW` | real clock | Pin the date/time the model is told (`2026-11-29T14:03:11-03:00` or a local `2026-11-29`); `TZ` picks the zone |
 | `--tui` | — | **default** | Terminal UI |
 | `--serve` | — | — | HTTP/WebSocket server instead of the TUI |
 | `--host` / `--port` | — | `127.0.0.1` / `7001` | Server bind |

@@ -215,6 +215,24 @@ cases is discarded, so spend the effort on the result instead. Always answer in
 the user's language.
 "#;
 
+/// How to read the per-turn `<env>` block. Static on purpose: the date itself
+/// is injected on the user turn, never here.
+const ENVIRONMENT_NOTE: &str = r#"
+# Environment and time
+
+Every user turn begins with an `<env>` block giving the current date, weekday
+and timezone. It is rebuilt on every turn, so it is the truth about "now": trust
+it over any date in your training data, in the bundled docs, or in an earlier
+turn. Read it before reasoning about today, tomorrow, a weekday, a month
+boundary or any date/TZ arithmetic, and before writing anything that depends on
+"today" (a daily log, a date filter, a `date('now')` seed, a boundary test).
+
+If the block says "pinned by MASSE_NOW", a fixed instant was set on purpose for
+this run (a repro or a test). The app and the tools still see the real clock, so
+use the pin only to reason about dates in the conversation — never to compute a
+value the app must store, and never hard-code it into the code you write.
+"#;
+
 const PROMPT_TOOL_REFERENCE: &str = r#"Tool reference (names only — full schemas are provided separately):
 - Files: read_file, write_file, edit_file, delete_file
 - Directories: create_dir, delete_dir, list_dir
@@ -240,6 +258,7 @@ pub fn build_system_prompt(ctx: &ProjectContext, debug: bool) -> String {
     prompt.push_str("\n\n");
     prompt.push_str(PROMPT_TOOL_REFERENCE);
     prompt.push_str(if debug { DEBUG_COMMS } else { USER_MODE });
+    prompt.push_str(ENVIRONMENT_NOTE);
 
     // The Bialet framework guide: a live copy if we found one, else the one
     // embedded in the binary.
@@ -345,6 +364,26 @@ mod tests {
         );
         assert!(prompt.contains("Bialet"));
         assert!(prompt.contains("Request.post"));
+    }
+
+    #[test]
+    fn the_clock_is_explained_but_never_baked_into_the_prompt() {
+        let prompt = build_system_prompt(
+            &ProjectContext {
+                root: PathBuf::from("/tmp"),
+                ..Default::default()
+            },
+            false,
+        );
+        // The model must know the block exists and how to read it.
+        assert!(prompt.contains("# Environment and time"));
+        assert!(prompt.contains("pinned by MASSE_NOW"));
+        // But the value itself belongs to the turn: a date in the cached prefix
+        // would go stale (and would break provider prompt caching).
+        let (at, pinned) = crate::clock::current();
+        let block = crate::clock::render(at, crate::clock::tz_name().as_deref(), pinned);
+        assert!(!prompt.contains(&block));
+        assert!(!prompt.contains("<env>\nnow: "));
     }
 
     #[test]

@@ -905,7 +905,13 @@ impl Agent {
 
         emit!(AgentEvent::UserMessage(text.to_string()));
         self.session.append(&Event::user_message(text)).await?;
-        self.messages.push(ChatMessage::user(text));
+        // The date is injected here, on the user turn, rather than in the system
+        // prompt: the prompt prefix stays byte-identical (provider cache) and
+        // the clock is refreshed every turn instead of going stale at midnight.
+        // Only the in-memory message carries it; the stored event keeps the raw
+        // text the user typed.
+        self.messages
+            .push(ChatMessage::user(crate::clock::with_block(text)));
 
         // Definition-of-done tracking: did we change Wren code since the last
         // green test run, and have we already nudged once this turn?

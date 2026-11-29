@@ -103,6 +103,12 @@ the binary at `assets/bialet_prompt.md`), the Wren language guide from wren.io
 The Wren standard library is bundled as `wren-*.md` pages that `bialet_docs`
 serves on demand, so the prompt only carries the language guide.
 
+The clock deliberately stays out of that prompt: it is the cacheable prefix, and
+a date baked into it would go stale the moment a session crosses midnight.
+`clock.rs` rebuilds an `<env>` block (ISO date, weekday, zone) and prepends it to
+every user turn in `Agent::run_turn`, in memory only — `session.csv` keeps the
+raw text. `MASSE_NOW` pins the instant for repros; `TZ` picks the zone.
+
 ## Session logs and the friction log
 
 `session.csv` is the only state, so nothing about the model's behaviour needs

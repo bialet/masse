@@ -2,6 +2,7 @@
 //! registry and session persistence together.
 
 pub mod agent;
+pub mod clock;
 pub mod context;
 pub mod error;
 pub mod markdown;
@@ -14,6 +15,7 @@ pub mod usage;
 pub use agent::{
     rebuild_messages, Agent, AgentConfig, AgentEvent, AgentHandle, DEFAULT_COMPACT_AT_PERCENT,
 };
+pub use clock::{parse_pinned, turn_block, with_block, NOW_ENV};
 pub use context::ProjectContext;
 pub use error::{CoreError, Result};
 pub use markdown::{Block, Inline};
