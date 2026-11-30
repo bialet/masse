@@ -21,6 +21,7 @@ pub use error::{CoreError, Result};
 pub use markdown::{Block, Inline};
 pub use message::{ChatMessage, Role, ToolCall};
 pub use present::{Shown, UserModeFilter};
+pub use prompt::build_lean_system_prompt;
 pub use prompt::build_system_prompt;
 pub use provider::{
     ChatRequest, ChatResponse, MockProvider, OpenAiProvider, Provider, ProviderError,

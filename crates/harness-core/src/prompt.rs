@@ -253,6 +253,18 @@ const PROMPT_TOOL_REFERENCE: &str = r#"Tool reference (names only — full schem
 /// `false` is user mode where the model stays quiet except for questions and
 /// the final explanation.
 pub fn build_system_prompt(ctx: &ProjectContext, debug: bool) -> String {
+    build_prompt(ctx, debug, false)
+}
+
+/// Like [`build_system_prompt`] but replaces the embedded Bialet and Wren
+/// guides with a pointer to the `bialet_docs` tool. Those two guides are ~37k
+/// tokens; local models with a small context window (and slow prefill) work far
+/// better when the docs are fetched on demand.
+pub fn build_lean_system_prompt(ctx: &ProjectContext, debug: bool) -> String {
+    build_prompt(ctx, debug, true)
+}
+
+fn build_prompt(ctx: &ProjectContext, debug: bool, lean: bool) -> String {
     let mut prompt = String::new();
     prompt.push_str(BASE_PROMPT);
     prompt.push_str("\n\n");
@@ -260,37 +272,50 @@ pub fn build_system_prompt(ctx: &ProjectContext, debug: bool) -> String {
     prompt.push_str(if debug { DEBUG_COMMS } else { USER_MODE });
     prompt.push_str(ENVIRONMENT_NOTE);
 
-    // The Bialet framework guide: a live copy if we found one, else the one
-    // embedded in the binary.
-    match &ctx.framework_prompt {
-        Some(FrameworkPrompt { source, content }) => {
-            prompt.push_str(&format!(
-                "\n\n# Bialet framework guide (source: {})\n\n\
-                 This is the authoritative reference for the framework. Follow it \
-                 exactly and do not invent syntax or conventions it does not \
-                 describe.\n\n",
-                source.display()
-            ));
-            prompt.push_str(localize_doc_links(content).trim());
-            prompt.push('\n');
+    if lean {
+        prompt.push_str(
+            "\n\n# Bialet framework guide (lean prompt)\n\n\
+             This session uses a reduced prompt so a local model with a small \
+             context window can fit it. The complete Bialet manual and the Wren \
+             core reference are bundled behind the `bialet_docs` tool: call it \
+             with `list=true`, then read the pages you need (for example \
+             `reference.md`, `http.md`, `database.md`, `forms.md`, \
+             `pitfalls.md`, `recipes.md`) before writing or changing `.wren` \
+             code. Do not invent syntax or conventions the docs do not describe.\n",
+        );
+    } else {
+        // The Bialet framework guide: a live copy if we found one, else the one
+        // embedded in the binary.
+        match &ctx.framework_prompt {
+            Some(FrameworkPrompt { source, content }) => {
+                prompt.push_str(&format!(
+                    "\n\n# Bialet framework guide (source: {})\n\n\
+                     This is the authoritative reference for the framework. Follow it \
+                     exactly and do not invent syntax or conventions it does not \
+                     describe.\n\n",
+                    source.display()
+                ));
+                prompt.push_str(localize_doc_links(content).trim());
+                prompt.push('\n');
+            }
+            None => {
+                prompt.push_str(
+                    "\n\n# Bialet framework guide (bundled copy)\n\n\
+                     This is the authoritative reference for the framework. Follow it \
+                     exactly and do not invent syntax or conventions it does not \
+                     describe.\n\n",
+                );
+                prompt.push_str(localize_doc_links(EMBEDDED_BIALET_PROMPT).trim());
+                prompt.push('\n');
+            }
         }
-        None => {
-            prompt.push_str(
-                "\n\n# Bialet framework guide (bundled copy)\n\n\
-                 This is the authoritative reference for the framework. Follow it \
-                 exactly and do not invent syntax or conventions it does not \
-                 describe.\n\n",
-            );
-            prompt.push_str(localize_doc_links(EMBEDDED_BIALET_PROMPT).trim());
-            prompt.push('\n');
-        }
-    }
 
-    // The Wren language itself. The framework guide above describes how
-    // Bialet wires Wren to HTTP and SQLite; this one covers the language.
-    prompt.push_str("\n\n");
-    prompt.push_str(EMBEDDED_WREN_PROMPT.trim());
-    prompt.push('\n');
+        // The Wren language itself. The framework guide above describes how
+        // Bialet wires Wren to HTTP and SQLite; this one covers the language.
+        prompt.push_str("\n\n");
+        prompt.push_str(EMBEDDED_WREN_PROMPT.trim());
+        prompt.push('\n');
+    }
 
     if let Some(agents) = &ctx.agents_md {
         prompt.push_str(
@@ -412,6 +437,26 @@ mod tests {
         assert!(prompt.contains("Query are not allowed inside"));
         assert!(prompt.contains("read it before the template"));
         assert!(prompt.contains("interpolate the plain value"));
+    }
+
+    #[test]
+    fn the_lean_prompt_drops_the_guides_but_points_at_the_tool() {
+        let ctx = ProjectContext {
+            root: PathBuf::from("/tmp"),
+            ..Default::default()
+        };
+        let full = build_system_prompt(&ctx, false);
+        let lean = build_lean_system_prompt(&ctx, false);
+        assert!(
+            lean.len() * 4 < full.len(),
+            "lean prompt is not much smaller"
+        );
+        assert!(!lean.contains("# Bialet framework guide (bundled copy)"));
+        assert!(lean.contains("`bialet_docs`"));
+        assert!(lean.contains("reference.md"));
+        // Everything that is not a guide stays.
+        assert!(lean.contains("# Environment and time"));
+        assert!(lean.contains("Tool reference"));
     }
 
     #[test]

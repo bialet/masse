@@ -14,8 +14,9 @@ use anyhow::{bail, Context, Result};
 use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use harness_core::{
-    build_system_prompt, format_cost, format_tokens, Agent, AgentConfig, AgentEvent, AgentHandle,
-    MockProvider, OpenAiProvider, ProjectContext, Provider, DEFAULT_COMPACT_AT_PERCENT,
+    build_lean_system_prompt, build_system_prompt, format_cost, format_tokens, Agent, AgentConfig,
+    AgentEvent, AgentHandle, MockProvider, OpenAiProvider, ProjectContext, Provider,
+    DEFAULT_COMPACT_AT_PERCENT,
 };
 use harness_server::AppState;
 use harness_session::{
@@ -40,6 +41,10 @@ const OPENCODE_KEY_PREFIX: &str = "oc_sk_";
 
 /// Ollama's OpenAI-compatible endpoint. It needs no API key.
 const OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434/v1";
+
+/// Local models are slow: a 4B model prefilling a 38k-token prompt can take
+/// minutes, so the 120 s cloud default would time out on the first turn.
+const LOCAL_REQUEST_TIMEOUT: u64 = 600;
 
 /// Profiles that work with only `provider` and `api_key`: the endpoint and a
 /// default model are built in. A value in the config file still wins. `None`
@@ -122,13 +127,22 @@ mod tests {
         try_resolve_from(args).unwrap()
     }
 
-    /// A path that does not exist, so the tests see an empty config.
+    /// A path that does not exist, so the tests see an empty config. Tests that
+    /// write must use [`temp_config`] instead: they run in parallel.
     fn absent_config() -> String {
         std::env::temp_dir()
             .join(format!("masse-resolve-test-{}", std::process::id()))
             .join("config")
             .display()
             .to_string()
+    }
+
+    /// A private, empty config path for a test that writes to it.
+    fn temp_config(name: &str) -> String {
+        let dir =
+            std::env::temp_dir().join(format!("masse-resolve-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("config").display().to_string()
     }
 
     #[test]
@@ -211,6 +225,83 @@ mod tests {
     }
 
     #[test]
+    fn a_local_profile_gets_a_longer_request_timeout() {
+        let config = absent_config();
+        let resolved = resolve_from(&[
+            "masse",
+            "--config-file",
+            &config,
+            "--provider",
+            "ollama",
+            "--model",
+            "qwen3.5:4b",
+            "-C",
+            ".",
+        ]);
+        assert_eq!(resolved.request_timeout, LOCAL_REQUEST_TIMEOUT);
+
+        // An explicit flag still wins, and a remote endpoint keeps 120 s.
+        let resolved = resolve_from(&[
+            "masse",
+            "--config-file",
+            &config,
+            "--provider",
+            "ollama",
+            "--model",
+            "qwen3.5:4b",
+            "--request-timeout",
+            "30",
+            "-C",
+            ".",
+        ]);
+        assert_eq!(resolved.request_timeout, 30);
+
+        let resolved = resolve_from(&[
+            "masse",
+            "--config-file",
+            &config,
+            "--api-key",
+            "sk-test",
+            "--base-url",
+            "https://example.test/v1",
+            "-C",
+            ".",
+        ]);
+        assert_eq!(resolved.request_timeout, 120);
+    }
+
+    #[test]
+    fn a_profile_can_turn_on_the_lean_prompt() {
+        let config = temp_config("lean");
+        config::set(Path::new(&config), "ollama.lean_prompt", "true").unwrap();
+        let resolved = resolve_from(&[
+            "masse",
+            "--config-file",
+            &config,
+            "--provider",
+            "ollama",
+            "--model",
+            "qwen3.5:4b",
+            "-C",
+            ".",
+        ]);
+        assert!(resolved.lean_prompt);
+
+        let resolved = resolve_from(&[
+            "masse",
+            "--config-file",
+            &config,
+            "--provider",
+            "deepseek",
+            "--api-key",
+            "sk-test",
+            "-C",
+            ".",
+        ]);
+        assert!(!resolved.lean_prompt);
+    }
+
+    #[test]
     fn the_ollama_profile_asks_for_a_model() {
         let config = absent_config();
         let err = try_resolve_from(&[
@@ -247,7 +338,7 @@ mod tests {
 
     #[test]
     fn a_local_profile_ignores_an_inherited_key() {
-        let config = absent_config();
+        let config = temp_config("inherited-key");
         // A shared top-level key must not be sent to a local server, and must
         // not make masse think it is talking to a remote provider.
         config::set(Path::new(&config), "api_key", "oc_sk_inherited").unwrap();
@@ -409,9 +500,15 @@ struct Cli {
     price_output: Option<f64>,
 
     /// Per-request provider timeout, in seconds. Prevents a hung endpoint from
-    /// freezing a turn.
+    /// freezing a turn. Local endpoints default to 600 s unless set explicitly.
     #[arg(long, default_value_t = 120)]
     request_timeout: u64,
+
+    /// Omit the embedded Bialet and Wren guides from the system prompt and use
+    /// the `bialet_docs` tool instead. Makes the ~38k-token prompt small enough
+    /// for local models with a limited context window.
+    #[arg(long, env = "MASSE_LEAN_PROMPT")]
+    lean_prompt: bool,
 
     /// Extra initial prompt file appended to the system prompt (for example a
     /// framework's AI prompt such as Bialet's docs/ai-prompt.md). Relative paths
@@ -506,6 +603,10 @@ struct Resolved {
     /// True when the endpoint needs no key (local server such as Ollama), so a
     /// missing key must not fall back to the mock provider.
     keyless: bool,
+    /// Effective per-request timeout; longer for local models.
+    request_timeout: u64,
+    /// Drop the embedded Bialet/Wren guides from the system prompt.
+    lean_prompt: bool,
     /// The profile in effect, if any.
     profile: Option<String>,
     config_path: Option<PathBuf>,
@@ -540,6 +641,7 @@ fn resolve(cli: &Cli, matches: &clap::ArgMatches) -> Result<Resolved> {
     let profile = cli.provider.clone().or_else(|| file.provider.clone());
     let selected = file.resolve(profile.as_deref());
     let known = profile.as_deref().and_then(known_profile);
+    let lean_prompt = cli.lean_prompt || selected.lean_prompt.unwrap_or(false);
 
     let (mut api_key, api_key_source) = if from_flag(matches, "api_key_file") {
         let p = cli.api_key_file.clone().unwrap_or_default();
@@ -617,6 +719,12 @@ fn resolve(cli: &Cli, matches: &clap::ArgMatches) -> Result<Resolved> {
         api_key = None;
     }
 
+    let request_timeout = if !from_flag(matches, "request_timeout") && keyless {
+        LOCAL_REQUEST_TIMEOUT
+    } else {
+        cli.request_timeout
+    };
+
     if let Some(key) = &api_key {
         if key.trim().is_empty() {
             bail!("API key is empty (use --mock to run offline)");
@@ -629,6 +737,8 @@ fn resolve(cli: &Cli, matches: &clap::ArgMatches) -> Result<Resolved> {
         api_key,
         api_key_source,
         keyless,
+        request_timeout,
+        lean_prompt,
         profile,
         config_path,
         config_loaded: file.loaded,
@@ -767,11 +877,15 @@ async fn run() -> Result<()> {
             resolved.base_url.clone(),
             resolved.api_key.clone().unwrap_or_default(),
             resolved.model.clone(),
-            Duration::from_secs(cli.request_timeout),
+            Duration::from_secs(resolved.request_timeout),
         ))
     };
 
-    let mut system_prompt = build_system_prompt(&project, cli.show_full_log());
+    let mut system_prompt = if resolved.lean_prompt {
+        build_lean_system_prompt(&project, cli.show_full_log())
+    } else {
+        build_system_prompt(&project, cli.show_full_log())
+    };
     if let Some(path) = &cli.prompt_file {
         let prompt_path = if path.is_absolute() {
             path.clone()
@@ -958,6 +1072,14 @@ async fn print_config(
     }
     println!("base url       : {}", resolved.base_url);
     println!("model          : {}", resolved.model);
+    println!(
+        "lean prompt    : {}",
+        if resolved.lean_prompt {
+            "on (bialet_docs instead of the embedded guides)"
+        } else {
+            "off"
+        }
+    );
     match &resolved.api_key {
         Some(k) => println!(
             "api key        : {} (from {})",
@@ -966,7 +1088,7 @@ async fn print_config(
         ),
         None => println!("api key        : (none)"),
     }
-    println!("request timeout: {}s", cli.request_timeout);
+    println!("request timeout: {}s", resolved.request_timeout);
     println!(
         "retries        : {} (base {}ms)",
         cli.max_retries, cli.retry_delay_ms

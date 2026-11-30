@@ -14,6 +14,7 @@
 //! model = deepseek-chat      # top level: shared defaults
 //! deepseek.api_key = sk-…    # per-profile values
 //! openai.model = gpt-4o-mini
+//! ollama.lean_prompt = true  # booleans accept true/false, yes/no, on/off, 1/0
 //! ```
 //!
 //! Precedence is resolved in `main.rs`; this module only reads, writes and
@@ -33,7 +34,7 @@ pub const CONFIG_FILE_ENV: &str = "MASSE_CONFIG_FILE";
 pub const CONFIG_DIR_ENV: &str = "MASSE_CONFIG_DIR";
 
 /// Keys understood inside a profile, plus the bare/top-level form.
-const KEYS: [&str; 3] = ["base_url", "model", "api_key"];
+const KEYS: [&str; 4] = ["base_url", "model", "api_key", "lean_prompt"];
 
 const FILE_NAME: &str = "config";
 
@@ -77,6 +78,18 @@ pub struct Profile {
     pub base_url: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
+    /// Drop the embedded Bialet/Wren guides (see `--lean-prompt`).
+    pub lean_prompt: Option<bool>,
+}
+
+/// Parse a config-file boolean. `true`/`false` are canonical; the usual
+/// aliases are accepted so `=1` or `=yes` do not fail silently.
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
 }
 
 impl Profile {
@@ -85,6 +98,10 @@ impl Profile {
             "base_url" => self.base_url = Some(value),
             "model" => self.model = Some(value),
             "api_key" => self.api_key = Some(value),
+            "lean_prompt" => match parse_bool(&value) {
+                Some(flag) => self.lean_prompt = Some(flag),
+                None => return false,
+            },
             _ => return false,
         }
         true
@@ -96,6 +113,7 @@ impl Profile {
             base_url: self.base_url.or(base.base_url),
             model: self.model.or(base.model),
             api_key: self.api_key.or(base.api_key),
+            lean_prompt: self.lean_prompt.or(base.lean_prompt),
         }
     }
 }
@@ -227,6 +245,9 @@ impl Config {
 /// every other line. Creates the file (mode 0600) and parent directory.
 pub fn set(path: &Path, key: &str, value: &str) -> Result<bool> {
     validate_key(key)?;
+    if (key == "lean_prompt" || key.ends_with(".lean_prompt")) && parse_bool(value).is_none() {
+        bail!("lean_prompt must be true or false (got `{value}`)");
+    }
     let mut config = load(path)?;
     let mut replaced = false;
     for line in config.lines.iter_mut() {
@@ -547,6 +568,24 @@ mod tests {
         assert_eq!(p.model.as_deref(), Some("shared-model"));
         assert_eq!(p.api_key.as_deref(), Some("sk-abc"));
         assert_eq!(p.base_url.as_deref(), Some("https://api.deepseek.com/v1"));
+    }
+
+    #[test]
+    fn parses_lean_prompt_booleans() {
+        let config = parse("ollama.lean_prompt = true\nother.lean_prompt = 0\n");
+        assert_eq!(config.resolve(Some("ollama")).lean_prompt, Some(true));
+        assert_eq!(config.resolve(Some("other")).lean_prompt, Some(false));
+        // A top-level flag is a default every profile inherits.
+        let config = parse("lean_prompt = yes\n");
+        assert_eq!(config.resolve(None).lean_prompt, Some(true));
+    }
+
+    #[test]
+    fn rejects_a_bad_lean_prompt_value() {
+        let dir = std::env::temp_dir().join(format!("masse-config-bool-{}", std::process::id()));
+        let file = dir.join("config");
+        let err = set(&file, "ollama.lean_prompt", "maybe").unwrap_err();
+        assert!(err.to_string().contains("true or false"), "{err}");
     }
 
     #[test]

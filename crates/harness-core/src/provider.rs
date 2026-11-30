@@ -79,6 +79,8 @@ pub struct OpenAiProvider {
     base_url: String,
     api_key: String,
     model: String,
+    /// Kept so a timeout can name the limit the user should raise.
+    request_timeout: Duration,
     /// True for OpenCode Console endpoints, which want `x-opencode-session` on
     /// every request so they can keep a conversation on one route.
     opencode: bool,
@@ -114,6 +116,7 @@ impl OpenAiProvider {
             base_url,
             api_key: api_key.into(),
             model: model.into(),
+            request_timeout,
         }
     }
 
@@ -170,8 +173,21 @@ impl Provider for OpenAiProvider {
             Ok(r) => r,
             Err(e) => {
                 // Network failures (timeout, refused, reset) are transient; a
-                // construction error is not.
-                let msg = format!("request to {} failed: {e}", self.endpoint());
+                // construction error is not. Keep the cause: on macOS a refused
+                // connection and a timeout both read as "error sending request"
+                // otherwise, which is useless while debugging a local model.
+                let msg = if e.is_timeout() {
+                    format!(
+                        "request to {} timed out after {}s (raise --request-timeout for slow local models)",
+                        self.endpoint(),
+                        self.request_timeout.as_secs()
+                    )
+                } else {
+                    let cause = std::error::Error::source(&e)
+                        .map(|source| format!(" ({source})"))
+                        .unwrap_or_default();
+                    format!("request to {} failed: {e}{cause}", self.endpoint())
+                };
                 return Err(if e.is_builder() {
                     ProviderError::Permanent(msg)
                 } else {

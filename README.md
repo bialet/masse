@@ -316,7 +316,8 @@ file.
 | `--bialet-bin` | `MASSE_BIALET_BIN` | `bialet` | Bialet binary |
 | `--bialet-docs` | `MASSE_BIALET_DOCS` | auto-detected | Docs directory for `bialet_docs` |
 | `--timeout` | — | `30` | Default external-command timeout (s) |
-| `--request-timeout` | — | `120` | Per-request provider timeout (s) |
+| `--request-timeout` | — | `120` (`600` for local endpoints) | Per-request provider timeout (s) |
+| `--lean-prompt` | `MASSE_LEAN_PROMPT` | — | Drop the embedded Bialet/Wren guides and use `bialet_docs`; shrinks the prompt for small local contexts |
 | `--prompt-file` | `MASSE_PROMPT_FILE` | — | Extra initial prompt appended on top of the Bialet guide |
 | `--max-iterations` | — | `50` | Tool-call iterations per turn; on reaching the cap the agent asks for a final answer without tools |
 | `--no-auto-commit` | — | — | Disable the automatic git commit after every turn |
@@ -360,6 +361,7 @@ provider = deepseek        # the profile used by default
 model = deepseek-chat      # top-level defaults, shared by every profile
 deepseek.api_key = sk-…    # per-profile values; any profile name works
 openai.base_url = https://api.openai.com/v1
+ollama.lean_prompt = true  # booleans: true/false, yes/no, on/off, 1/0
 ```
 
 Precedence, lowest to highest:
@@ -423,6 +425,36 @@ keeps using whatever it used before. To make Ollama the default instead:
 ```bash
 masse config set provider ollama
 ```
+
+Local endpoints get a 600 s request timeout by default (a 4B model prefilling a
+large prompt can take minutes), and loopback requests send no `Authorization`
+header.
+
+#### Context and prompt size
+
+masse's full system prompt — base instructions, Bialet guide, Wren reference and
+tool schemas — is roughly 38k tokens. Ollama's default `num_ctx` is 8k, so most
+of it is silently truncated and every turn re-prefills slowly. Give the model a
+context that fits:
+
+```bash
+printf 'FROM qwen3.5:4b\nPARAMETER num_ctx 40960\n' > Modelfile.masse
+ollama create qwen3.5:4b-40k -f Modelfile.masse
+masse config set ollama.model qwen3.5:4b-40k
+```
+
+On a small machine, `--lean-prompt` is the better trade: it replaces the two
+embedded guides (~37k tokens) with a pointer to the `bialet_docs` tool, which the
+model calls when it actually needs a page. The first turn then prefills a few
+thousand tokens instead of ~38k. Set it for one profile in the config file:
+
+```bash
+masse config set ollama.lean_prompt true
+masse --provider ollama --model qwen3.5:4b-16k -C ~/code/app
+```
+
+Or per run with `--lean-prompt` / `MASSE_LEAN_PROMPT=true`. When prefill still
+exceeds the timeout, raise it explicitly with `--request-timeout 900`.
 
 Ollama listens on loopback only by default. If it runs on another machine, set
 `ollama.base_url = http://that-host:11434/v1`; masse still treats the profile as
