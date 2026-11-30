@@ -308,8 +308,8 @@ file.
 | `--host` / `--port` | — | `127.0.0.1` / `7001` | Server bind |
 | `--model` | `MASSE_MODEL` | config file, then `deepseek-chat` | Model id |
 | `--base-url` | `MASSE_BASE_URL` | config file, then `https://api.deepseek.com/v1` | OpenAI-compatible base URL |
-| `--provider` | `MASSE_PROVIDER` | config file's `provider` key | Named provider profile; `opencode-go` and `opencode` come with an endpoint and default model |
-| `--api-key` | `MASSE_API_KEY` | config file | API key (absent ⇒ mock provider) |
+| `--provider` | `MASSE_PROVIDER` | config file's `provider` key | Named provider profile; `opencode-go`, `opencode` and `ollama` come with an endpoint (and a default model, except `ollama`) |
+| `--api-key` | `MASSE_API_KEY` | config file | API key. Absent ⇒ mock provider, unless the endpoint is local (Ollama, LM Studio, vLLM) |
 | `--api-key-file` | `MASSE_API_KEY_FILE` | — | Read the key from a file; beats `--api-key` |
 | `--config-file` | `MASSE_CONFIG_FILE` | `<user config dir>/masse/config` | Configuration file |
 | `--mock` | — | — | Force the offline mock provider |
@@ -330,7 +330,9 @@ file.
 
 The provider speaks the OpenAI `chat/completions` protocol, so DeepSeek, OpenAI,
 Groq, OpenRouter, Ollama, vLLM and similar work by setting `--base-url` and
-`--api-key`. With no key, or with `--mock`, the offline mock provider is used.
+`--api-key`. Endpoints on this machine (`localhost`, `127.0.0.0/8`, `::1`) need
+no key: masse drops the `Authorization` header and never falls back to the mock
+provider. Elsewhere, no key (or `--mock`) means the offline mock provider.
 
 ### Persistent configuration
 
@@ -404,6 +406,28 @@ masse --model glm-5.3             # or set opencode-go.model in the config file
 
 For pay-as-you-go Console billing use the `opencode` profile instead. Both
 profiles take the same key.
+
+### Local models (Ollama)
+
+The built-in `ollama` profile points at `http://127.0.0.1:11434/v1` and needs no
+key. It has no default model — name one you have pulled (it must support tools):
+
+```bash
+masse config set ollama.model qwen3.5:4b
+masse --provider ollama -C ~/code/my-project
+```
+
+That leaves the profile selected by your config file untouched, so plain `masse`
+keeps using whatever it used before. To make Ollama the default instead:
+
+```bash
+masse config set provider ollama
+```
+
+Ollama listens on loopback only by default. If it runs on another machine, set
+`ollama.base_url = http://that-host:11434/v1`; masse still treats the profile as
+keyless. Any other local OpenAI-compatible server (LM Studio, vLLM, llama.cpp)
+works the same way by putting its URL in `--base-url` or a profile.
 
 Go asks clients to identify themselves and to keep a conversation on one route.
 masse therefore sends `User-Agent: masse/<version>` on every request, and, for

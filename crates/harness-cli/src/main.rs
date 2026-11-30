@@ -38,23 +38,43 @@ const OPENCODE_GO_MODEL: &str = "deepseek-v4.1-flash";
 /// Console API keys (Go and pay-as-you-go) all start like this.
 const OPENCODE_KEY_PREFIX: &str = "oc_sk_";
 
+/// Ollama's OpenAI-compatible endpoint. It needs no API key.
+const OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434/v1";
+
 /// Profiles that work with only `provider` and `api_key`: the endpoint and a
-/// default model are built in. A value in the config file still wins.
-const KNOWN_PROFILES: &[(&str, &str, &str)] = &[
-    ("opencode-go", OPENCODE_GO_BASE_URL, OPENCODE_GO_MODEL),
+/// default model are built in. A value in the config file still wins. `None`
+/// for the model means the user must choose one (Ollama serves whatever was
+/// pulled locally, so there is no sensible default).
+const KNOWN_PROFILES: &[(&str, &str, Option<&str>)] = &[
+    ("opencode-go", OPENCODE_GO_BASE_URL, Some(OPENCODE_GO_MODEL)),
     (
         "opencode",
         "https://opencode.ai/inference/openai/v1",
-        OPENCODE_GO_MODEL,
+        Some(OPENCODE_GO_MODEL),
     ),
+    ("ollama", OLLAMA_BASE_URL, None),
 ];
 
 /// Built-in `(base_url, model)` defaults for a profile name.
-fn known_profile(name: &str) -> Option<(&'static str, &'static str)> {
+fn known_profile(name: &str) -> Option<(&'static str, Option<&'static str>)> {
     KNOWN_PROFILES
         .iter()
         .find(|(profile, _, _)| *profile == name)
         .map(|(_, base_url, model)| (*base_url, *model))
+}
+
+/// Whether `base_url` points at this machine. Loopback servers (Ollama, LM
+/// Studio, vLLM) accept unauthenticated requests, so they need no API key.
+fn is_local_endpoint(base_url: &str) -> bool {
+    url::Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.host().map(|host| host.to_string()))
+        .is_some_and(|host| {
+            host.trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .map_or(host == "localhost", |ip| ip.is_loopback())
+        })
 }
 
 #[cfg(test)]
@@ -65,16 +85,41 @@ mod tests {
     fn known_profiles_bundle_an_endpoint_and_a_model() {
         let (base_url, model) = known_profile("opencode-go").unwrap();
         assert_eq!(base_url, "https://opencode.ai/inference/go/openai/v1");
-        assert_eq!(model, "deepseek-v4.1-flash");
+        assert_eq!(model, Some("deepseek-v4.1-flash"));
         assert!(known_profile("opencode").is_some());
+        // Ollama has a built-in endpoint but no default model.
+        let (base_url, model) = known_profile("ollama").unwrap();
+        assert_eq!(base_url, OLLAMA_BASE_URL);
+        assert_eq!(model, None);
         // Ordinary profiles still rely on the config file.
         assert!(known_profile("deepseek").is_none());
     }
 
-    fn resolve_from(args: &[&str]) -> Resolved {
+    #[test]
+    fn only_loopback_endpoints_are_local() {
+        for url in [
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:1234/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            assert!(is_local_endpoint(url), "{url} should be local");
+        }
+        for url in [
+            "https://api.deepseek.com/v1",
+            "http://192.168.1.20:11434/v1",
+        ] {
+            assert!(!is_local_endpoint(url), "{url} should not be local");
+        }
+    }
+
+    fn try_resolve_from(args: &[&str]) -> Result<Resolved> {
         let matches = Cli::command().get_matches_from(args);
         let cli = Cli::from_arg_matches(&matches).unwrap();
-        resolve(&cli, &matches).unwrap()
+        resolve(&cli, &matches)
+    }
+
+    fn resolve_from(args: &[&str]) -> Resolved {
+        try_resolve_from(args).unwrap()
     }
 
     /// A path that does not exist, so the tests see an empty config.
@@ -144,6 +189,82 @@ mod tests {
         ]);
         assert_eq!(resolved.base_url, DEFAULT_BASE_URL);
     }
+
+    #[test]
+    fn the_ollama_profile_works_without_a_key() {
+        let config = absent_config();
+        let resolved = resolve_from(&[
+            "masse",
+            "--config-file",
+            &config,
+            "--provider",
+            "ollama",
+            "--model",
+            "qwen3.5:4b",
+            "-C",
+            ".",
+        ]);
+        assert_eq!(resolved.base_url, OLLAMA_BASE_URL);
+        assert_eq!(resolved.model, "qwen3.5:4b");
+        assert!(resolved.api_key.is_none());
+        assert!(resolved.keyless);
+    }
+
+    #[test]
+    fn the_ollama_profile_asks_for_a_model() {
+        let config = absent_config();
+        let err = try_resolve_from(&[
+            "masse",
+            "--config-file",
+            &config,
+            "--provider",
+            "ollama",
+            "-C",
+            ".",
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--model"), "{err}");
+    }
+
+    #[test]
+    fn an_explicit_local_endpoint_needs_no_key() {
+        let config = absent_config();
+        let resolved = resolve_from(&[
+            "masse",
+            "--config-file",
+            &config,
+            "--base-url",
+            "http://127.0.0.1:11434/v1",
+            "--model",
+            "gemma3:1b",
+            "-C",
+            ".",
+        ]);
+        assert!(resolved.keyless);
+        assert_eq!(resolved.model, "gemma3:1b");
+    }
+
+    #[test]
+    fn a_local_profile_ignores_an_inherited_key() {
+        let config = absent_config();
+        // A shared top-level key must not be sent to a local server, and must
+        // not make masse think it is talking to a remote provider.
+        config::set(Path::new(&config), "api_key", "oc_sk_inherited").unwrap();
+        let resolved = resolve_from(&[
+            "masse",
+            "--config-file",
+            &config,
+            "--provider",
+            "ollama",
+            "--model",
+            "qwen3.5:4b",
+            "-C",
+            ".",
+        ]);
+        assert!(resolved.keyless);
+        assert!(resolved.api_key.is_none());
+    }
 }
 
 #[derive(Debug, Parser)]
@@ -202,11 +323,13 @@ struct Cli {
     base_url: Option<String>,
 
     /// Named provider profile from the config file (its `base_url`, `model` and
-    /// `api_key`). Overrides the file's top-level `provider` key.
+    /// `api_key`). Built in: `opencode-go`, `opencode`, `ollama`. Overrides the
+    /// file's top-level `provider` key.
     #[arg(long, env = "MASSE_PROVIDER")]
     provider: Option<String>,
 
-    /// API key. When absent (and --mock is not set) masse runs the mock provider.
+    /// API key. When absent (and --mock is not set) masse runs the mock
+    /// provider, unless the endpoint is local (Ollama, LM Studio, vLLM).
     #[arg(long, env = "MASSE_API_KEY")]
     api_key: Option<String>,
 
@@ -373,12 +496,16 @@ enum SessionsAction {
 
 /// Provider settings after layering the config file, the environment and the
 /// command line (lowest to highest precedence).
+#[derive(Debug)]
 struct Resolved {
     base_url: String,
     model: String,
     api_key: Option<String>,
     /// Where the key came from, for `--print-config`.
     api_key_source: String,
+    /// True when the endpoint needs no key (local server such as Ollama), so a
+    /// missing key must not fall back to the mock provider.
+    keyless: bool,
     /// The profile in effect, if any.
     profile: Option<String>,
     config_path: Option<PathBuf>,
@@ -387,6 +514,12 @@ struct Resolved {
 
 fn from_flag(matches: &clap::ArgMatches, id: &str) -> bool {
     matches.value_source(id) == Some(ValueSource::CommandLine)
+}
+
+/// The mock provider is the fallback only when there is no key *and* the
+/// endpoint does not accept unauthenticated requests (local servers do).
+fn uses_mock(cli: &Cli, resolved: &Resolved) -> bool {
+    cli.mock || (resolved.api_key.is_none() && !resolved.keyless)
 }
 
 fn from_env(matches: &clap::ArgMatches, id: &str) -> bool {
@@ -408,7 +541,7 @@ fn resolve(cli: &Cli, matches: &clap::ArgMatches) -> Result<Resolved> {
     let selected = file.resolve(profile.as_deref());
     let known = profile.as_deref().and_then(known_profile);
 
-    let (api_key, api_key_source) = if from_flag(matches, "api_key_file") {
+    let (mut api_key, api_key_source) = if from_flag(matches, "api_key_file") {
         let p = cli.api_key_file.clone().unwrap_or_default();
         (
             Some(read_key_file(&p)?),
@@ -456,18 +589,33 @@ fn resolve(cli: &Cli, matches: &clap::ArgMatches) -> Result<Resolved> {
                 DEFAULT_BASE_URL.to_string()
             }
         });
-    let model = cli
-        .model
-        .clone()
-        .or(selected.model)
-        .or_else(|| known.map(|(_, model)| model.to_string()))
-        .unwrap_or_else(|| {
-            if console_key {
-                OPENCODE_GO_MODEL.to_string()
-            } else {
-                DEFAULT_MODEL.to_string()
-            }
-        });
+
+    // A known profile without a built-in model (Ollama) cannot guess one:
+    // whatever was pulled locally is the right answer. Fail loudly instead of
+    // silently sending a DeepSeek model id to a local server.
+    let configured_model = cli.model.clone().or(selected.model.clone());
+    if configured_model.is_none() && known.is_some() && known.and_then(|(_, m)| m).is_none() {
+        let name = profile.as_deref().unwrap_or_default();
+        bail!(
+            "provider `{name}` needs a model: pass --model or set {name}.model in the config file"
+        );
+    }
+    let model = configured_model
+        .or_else(|| known.and_then(|(_, model)| model).map(str::to_string))
+        .or_else(|| console_key.then(|| OPENCODE_GO_MODEL.to_string()))
+        .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+
+    // Loopback endpoints and Ollama need no key. Drop a key inherited from the
+    // top-level config instead of sending it to a local server; an explicit
+    // --api-key/MASSE_API_KEY still wins, for local gateways that want one.
+    let explicit_key = from_flag(matches, "api_key_file")
+        || from_flag(matches, "api_key")
+        || from_env(matches, "api_key_file")
+        || from_env(matches, "api_key");
+    let keyless = profile.as_deref() == Some("ollama") || is_local_endpoint(&base_url);
+    if keyless && !explicit_key {
+        api_key = None;
+    }
 
     if let Some(key) = &api_key {
         if key.trim().is_empty() {
@@ -480,6 +628,7 @@ fn resolve(cli: &Cli, matches: &clap::ArgMatches) -> Result<Resolved> {
         model,
         api_key,
         api_key_source,
+        keyless,
         profile,
         config_path,
         config_loaded: file.loaded,
@@ -605,7 +754,7 @@ async fn run() -> Result<()> {
     let processes = ctx.processes.clone();
 
     // Provider.
-    let provider: Arc<dyn Provider> = if cli.mock || resolved.api_key.is_none() {
+    let provider: Arc<dyn Provider> = if uses_mock(&cli, &resolved) {
         if !cli.mock {
             eprintln!(
                 "[masse] no API key set; using the offline mock provider \
@@ -783,11 +932,16 @@ async fn print_config(
     }
     println!(
         "provider       : {}",
-        if cli.mock || resolved.api_key.is_none() {
+        if uses_mock(cli, resolved) {
             "mock (no API key)".to_string()
         } else {
             let name = resolved.profile.as_deref().unwrap_or("default");
-            format!("openai-compatible [profile {name}]")
+            let note = if resolved.keyless {
+                ", no key needed"
+            } else {
+                ""
+            };
+            format!("openai-compatible [profile {name}{note}]")
         }
     );
     match &resolved.config_path {

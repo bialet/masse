@@ -719,6 +719,7 @@ dependencies = [
  "rpassword",
  "serde_json",
  "tokio",
+ "url",
 ]
 
 [[package]]

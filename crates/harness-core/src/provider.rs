@@ -153,11 +153,13 @@ impl Provider for OpenAiProvider {
             body["tool_choice"] = Json::String("auto".into());
         }
 
-        let mut http = self
-            .client
-            .post(self.endpoint())
-            .bearer_auth(&self.api_key)
-            .json(&body);
+        // Local servers (Ollama, LM Studio, vLLM) need no key; sending an empty
+        // `Authorization: Bearer` header upsets some of them, so omit it.
+        let mut builder = self.client.post(self.endpoint());
+        if !self.api_key.is_empty() {
+            builder = builder.bearer_auth(&self.api_key);
+        }
+        let mut http = builder.json(&body);
         if self.opencode {
             if let Some(id) = request.session_id.as_deref().filter(|id| !id.is_empty()) {
                 http = http.header("x-opencode-session", id);
@@ -415,6 +417,18 @@ mod tests {
         assert!(
             head.contains("x-opencode-session: 20261118-120000-abc\r\n"),
             "session header missing from:\n{head}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_keyless_provider_sends_no_authorization_header() {
+        let (base_url, server) = serve_once().await;
+        let provider = OpenAiProvider::new(base_url, "", "test-model");
+        provider.complete(request(None)).await.unwrap();
+        let head = server.await.unwrap().to_ascii_lowercase();
+        assert!(
+            !head.contains("authorization:"),
+            "unexpected authorization header:\n{head}"
         );
     }
 
